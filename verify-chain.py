@@ -27,7 +27,9 @@ import time
 import urllib.error
 import urllib.request
 
-RG_DIR = os.path.dirname(os.path.abspath(__file__))
+# Home of the railguard state, NOT the script location -- the script may be installed
+# to /usr/local/bin while audit.jsonl and watchdog.log live with the service.
+RG_DIR = os.environ.get("RG_DIR", "/root/AI/railguard")
 FRONT_PORT = os.environ.get("RG_PORT", "20128")
 BACK_PORT = os.environ.get("RG_UPSTREAM_PORT", "20129")
 NETBIRD_IP = os.environ.get("RG_NETBIRD_IP", "100.66.15.76")
