@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>9Router + Railguard — cara kerja</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: inherit; color: var(--foreground); background: transparent; }
+  h2 { font-size:14px; margin:0 0 4px; letter-spacing:.04em; text-transform:uppercase; }
+  .sub { color: var(--muted-foreground); font-size:12px; margin-bottom:12px; line-height:1.55; }
+  .mono { font-family: ui-monospace, monospace; }
+  code { font-family: ui-monospace, monospace; font-size:11px; border:1px solid var(--border, #444);
+         border-radius:4px; padding:0 4px; white-space:nowrap; }
+  .wrap { display:grid; gap:20px; padding-bottom:16px; }
+  .sec { border-top:1px solid var(--border, #444); padding-top:14px; }
+
+  /* ---------- vertical pipeline ---------- */
+  .pipe { display:grid; gap:0; }
+  .row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:10px; align-items:center; }
+  .box { border:1px solid var(--border,#444); border-radius:10px; padding:9px 12px;
+         background:var(--card, transparent); min-width:0; }
+  .box.hl { border-color:#22c55e; border-width:2px; }
+  .box .t { font-size:12.5px; font-weight:600; }
+  .box .m { font-size:11px; color:var(--muted-foreground); margin-top:2px; font-family:ui-monospace,monospace;
+            overflow-wrap:anywhere; }
+  .tag { font-size:10px; color:var(--muted-foreground); text-align:right; white-space:nowrap; padding-right:14px; }
+  .down { display:grid; justify-items:start; padding:3px 0 3px 18px; }
+  .down span { font-size:10px; color:var(--muted-foreground); }
+  .down .g { font-size:13px; line-height:1; color:var(--muted-foreground); }
+
+  /* ---------- cards ---------- */
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:10px; margin-top:12px; }
+  .step { border:1px solid var(--border,#444); border-left-width:3px; border-radius:8px; padding:10px 12px; }
+  .step .n { font-size:10px; color:var(--muted-foreground); }
+  .step .h { font-size:12px; font-weight:600; margin:2px 0 5px; }
+  .step .b { font-size:11.5px; color:var(--muted-foreground); line-height:1.55; }
+  .s1 { border-left-color:#22c55e } .s2 { border-left-color:#eab308 }
+  .s3 { border-left-color:#3b82f6 } .s4 { border-left-color:#a855f7 }
+
+  .zone { border:1px dashed var(--border,#444); border-radius:10px; padding:10px 12px;
+          font-size:11.5px; color:var(--muted-foreground); line-height:1.7; }
+  .zone-hd { font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; margin-bottom:6px; color:var(--foreground); }
+
+  table { width:100%; border-collapse:collapse; font-size:11.5px; margin-top:8px; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--border,#444); vertical-align:top; }
+  th { color:var(--muted-foreground); font-weight:500; font-size:10.5px; text-transform:uppercase; letter-spacing:.04em; }
+  .ok { color:#22c55e; font-weight:600 } .bad { color:#ef4444; font-weight:600 }
+
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .chip { font-size:11px; border:1px solid var(--border,#444); border-radius:999px; padding:2px 9px;
+          font-family:ui-monospace,monospace; }
+  .note { font-size:11px; color:var(--muted-foreground); margin-top:9px; line-height:1.6; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- 1 -->
+  <div>
+    <h2>Jalur satu-satunya</h2>
+    <div class="sub">Klien tidak lagi menyentuh 9Router. Nomor port di sisi klien tetap <span class="mono">20128</span> —
+      yang berubah hanya proses yang memegangnya, jadi tidak ada config klien yang perlu disunting.</div>
+
+    <div class="pipe">
+      <div class="row">
+        <div class="box"><div class="t">Klien</div>
+          <div class="m">Hermes · hindsight · Mac / Windows / Linux</div></div>
+        <div class="tag">key API</div>
+      </div>
+      <div class="down"><span class="g">▼</span><span>HTTP ke 0.0.0.0:20128</span></div>
+
+      <div class="row">
+        <div class="box hl"><div class="t">RAILGUARD</div>
+          <div class="m">0.0.0.0:20128 · python3 · systemd</div></div>
+        <div class="tag">satu-satunya<br>listener publik</div>
+      </div>
+      <div class="down"><span class="g">▼</span><span>loopback ke 127.0.0.1:20129</span></div>
+
+      <div class="row">
+        <div class="box"><div class="t">9Router</div>
+          <div class="m">127.0.0.1:20129 · node-24 · systemd</div></div>
+        <div class="tag">hanya dari<br>dalam host</div>
+      </div>
+      <div class="down"><span class="g">▼</span><span>HTTPS ke 6 provider</span></div>
+
+      <div class="row">
+        <div class="box"><div class="t">Provider</div>
+          <div class="m">classai · sekai · nusagate · wflabs · commandcode</div></div>
+        <div class="tag">internet</div>
+      </div>
+    </div>
+
+    <div class="cards">
+      <div class="zone">
+        <div class="zone-hd">Pintu depan — 0.0.0.0:20128</div>
+        Tanpa API key → <span class="mono">401</span><br>
+        Key salah → <span class="mono">401</span><br>
+        <code>x-forwarded-for</code> dari klien dibuang, di-set ulang oleh railguard<br>
+        Spoof sebagai localhost → tetap <span class="mono">401</span>
+      </div>
+      <div class="zone">
+        <div class="zone-hd">Ruang mesin — 127.0.0.1:20129</div>
+        Dari host lain (NetBird) → <span class="mono">refused</span>, bukan 200<br>
+        Dashboard &amp; config API di belakang login<br>
+        DB kredensial mode <span class="mono">600</span>, root saja<br>
+        Socket non-loopback 9Router → tidak ada
+      </div>
+    </div>
+  </div>
+
+  <!-- 2 -->
+  <div class="sec">
+    <h2>Yang terjadi di dalam railguard</h2>
+    <div class="sub">Urutannya yang penting: redaksi terjadi <em>sebelum</em> body diteruskan, jadi secret tidak pernah
+      masuk ke 9Router sama sekali — termasuk ke log request internalnya.</div>
+    <div class="cards">
+      <div class="step s1"><div class="n">01</div><div class="h">Terima body</div>
+        <div class="b">Baca body mentah, cek <code>content-type</code>. JSON → disapu per nilai string.
+          Teks → regex. <b>Binary dilewati utuh</b> supaya file tidak rusak.</div></div>
+      <div class="step s2"><div class="n">02</div><div class="h">Sapu &amp; ganti</div>
+        <div class="b">11 pola dijalankan. Kunci JSON dan skema <code>tools</code> tidak disentuh,
+          jadi payload tetap valid untuk provider.</div></div>
+      <div class="step s3"><div class="n">03</div><div class="h">Catat jejak</div>
+        <div class="b">Tulis <span class="mono">ts · path · jenis:jumlah · sha256</span> ke
+          <code>audit.jsonl</code>. Isi secret <b>tidak pernah</b> disimpan.</div></div>
+      <div class="step s4"><div class="n">04</div><div class="h">Teruskan streaming</div>
+        <div class="b">Kirim ke 9Router; balasan diteruskan sebagai SSE tanpa buffering.
+          <code>accept-encoding: identity</code> menjaga byte tetap utuh.</div></div>
+    </div>
+    <div class="chips">
+      <span class="chip">private-key</span><span class="chip">aws-key</span><span class="chip">github-token</span>
+      <span class="chip">anthropic-key</span><span class="chip">openai-key</span><span class="chip">slack-token</span>
+      <span class="chip">google-api-key</span><span class="chip">jwt</span><span class="chip">db-url</span>
+      <span class="chip">credential-assign</span><span class="chip">bearer</span>
+    </div>
+    <div class="note">Terbukti pada satu request nyata (24 KB prompt): <span class="mono">hits={"aws-key":18,"github-token":3,"private-key":3,"db-url":9,"credential-assign":25}</span> → <span class="mono">status: scrubbed</span></div>
+  </div>
+
+  <!-- 3 -->
+  <div class="sec">
+    <h2>Yang tetap dikerjakan 9Router</h2>
+    <div class="sub">Railguard tidak menyentuh logika routing. Semua ini masih berjalan — hanya tidak lagi menghadap jaringan.</div>
+    <table>
+      <tr><th>Tanggung jawab</th><th>Bukti terverifikasi</th></tr>
+      <tr><td>Auth API key</td><td class="mono">6 key aktif · 401 tanpa key</td></tr>
+      <tr><td>Combo &amp; fallback antar provider</td><td class="mono">3 combo · 6 node provider</td></tr>
+      <tr><td>Rotasi 10 koneksi provider</td><td class="mono">providerConnections</td></tr>
+      <tr><td>Auto-ban model yang error</td><td class="mono">ban_events: 69 aktif</td></tr>
+      <tr><td>Pencatatan pemakaian</td><td class="mono">usageHistory: 75.770 baris</td></tr>
+      <tr><td>Kompresi konteks (headroom)</td><td class="mono">127.0.0.1:8787</td></tr>
+    </table>
+  </div>
+
+  <!-- 4 -->
+  <div class="sec">
+    <h2>Kalau ada yang bergeser</h2>
+    <div class="sub">Update 9Router boleh seperti biasa. Dua lapis menjaga invariannya.</div>
+    <div class="cards">
+      <div class="step s1"><div class="n">OTOMATIS · ≤ 2 MENIT</div><div class="h">Watchdog</div>
+        <div class="b">Cek berkala: ada socket 9Router non-loopback? Port 20128 direbut proses lain?
+          File kredensial jadi longgar? Rantai mati? → perbaiki, lalu tulis ALERT.</div></div>
+      <div class="step s3"><div class="n">MANUAL · SETELAH UPDATE</div><div class="h">railguard-check</div>
+        <div class="b">22 cek, exit 1 kalau ada yang FAIL. Jalankan setelah
+          <code>npm i -g 9router@latest</code>.</div></div>
+    </div>
+    <table>
+      <tr><th>Invarian yang diperiksa</th><th>Status</th></tr>
+      <tr><td>railguard memegang 0.0.0.0:20128</td><td class="ok">PASS</td></tr>
+      <tr><td>9Router hanya di 127.0.0.1:20129</td><td class="ok">PASS</td></tr>
+      <tr><td>Tidak ada socket 9Router non-loopback</td><td class="ok">PASS</td></tr>
+      <tr><td>Klien remote tidak dianggap lokal</td><td class="ok">PASS</td></tr>
+      <tr><td>9Router tak terjangkau dari host lain</td><td class="ok">PASS</td></tr>
+      <tr><td>Redaksi aktif — offline + canary live</td><td class="ok">PASS</td></tr>
+      <tr><td>File kredensial root-only</td><td class="ok">PASS</td></tr>
+      <tr><td>Klien menunjuk front door, bukan 20129</td><td class="ok">PASS</td></tr>
+    </table>
+    <div class="note"><b class="bad">Batas jujur:</b> railguard hanya menyaring <b>permintaan</b>. Kalau model
+      membocorkan secret di jawabannya, itu lolos — respons tidak difilter. Juga belum ada failover:
+      railguard mati berarti semua klien mati.</div>
+  </div>
+
+</div>
+</body>
+</html>
