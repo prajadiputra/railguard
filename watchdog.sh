@@ -49,11 +49,23 @@ if [ -n "$bad" ]; then
   chmod -R go-rwx /root/.9router
 fi
 
-# railguard must be up and answering
+# railguard must be up and answering. Retry before alerting: a restart takes a few
+# seconds, and a single-shot probe there produces noise instead of signal.
 systemctl is-active --quiet railguard || { alert "railguard not active — starting"; systemctl start railguard >>"$LOG" 2>&1; }
-code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1:20128/__health)
-[ "$code" = "200" ] || alert "railguard health=$code"
+probe() {  # $1=path ; echoes the last code after 3 tries over ~12s
+  local c=000
+  for _ in 1 2 3; do
+    c=$(curl -s -o /dev/null -m 6 -w '%{http_code}' "http://127.0.0.1:20128$1")
+    case "$1:$c" in
+      /__health:200|*/v1/models:200|*/v1/models:401) echo "$c"; return 0 ;;
+    esac
+    sleep 4
+  done
+  echo "$c"
+}
+code=$(probe /__health)
+[ "$code" = "200" ] || alert "railguard health=$code (3 tries)"
 # and 9router must be reachable *through* it
-code9=$(curl -s -o /dev/null -m 8 -w '%{http_code}' http://127.0.0.1:20128/v1/models)
-case "$code9" in 200|401) : ;; *) alert "chain broken: /v1/models via railguard=$code9";; esac
+code9=$(probe /v1/models)
+case "$code9" in 200|401) : ;; *) alert "chain broken: /v1/models via railguard=$code9 (3 tries)";; esac
 exit 0
