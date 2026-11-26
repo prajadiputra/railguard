@@ -1,0 +1,8 @@
+[Unit]
+Description=Railguard invariant watchdog (9router loopback-only, railguard owns :20128)
+After=railguard.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/bin/bash /root/AI/railguard/watchdog.sh

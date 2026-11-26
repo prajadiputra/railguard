@@ -1,0 +1,11 @@
+[Unit]
+Description=Run railguard invariant watchdog every 2 minutes
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=railguard-watchdog.service
+
+[Install]
+WantedBy=timers.target

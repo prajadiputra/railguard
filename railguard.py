@@ -70,14 +70,24 @@ def scrub_obj(obj, hits):
     return obj
 
 
+TEXTUAL = ("json", "text/", "xml", "x-www-form-urlencoded", "javascript")
+
+
 def scrub_body(raw: bytes, content_type: str):
-    """Return (bytes, hits). JSON bodies are scrubbed per string value so keys stay valid."""
+    """Return (bytes, hits). JSON is scrubbed per string value so keys stay valid.
+
+    Binary/unknown content types are returned untouched -- decoding them as UTF-8 would
+    silently corrupt uploads (audio, PDF, images).
+    """
     hits = {}
-    if "json" in content_type:
+    ct = (content_type or "").lower()
+    if "json" in ct:
         try:
             return json.dumps(scrub_obj(json.loads(raw), hits)).encode(), hits
         except Exception:
             pass  # malformed JSON -> fall through to raw scrub, upstream will reject anyway
+    if not any(t in ct for t in TEXTUAL):
+        return raw, hits
     return _scrub_str(raw.decode("utf-8", "replace"), hits).encode(), hits
 
 
@@ -107,8 +117,14 @@ async def proxy(path: str, request: Request):
         if not WARN_ONLY:
             raw = scrubbed
     headers = {k: v for k, v in request.headers.items()
-               if k.lower() not in ("host", "content-length", "accept-encoding")}
+               if k.lower() not in ("host", "content-length", "accept-encoding",
+                                    "x-9r-real-ip", "x-9r-peer-token", "x-9r-via-proxy")}
     headers["accept-encoding"] = "identity"  # ponytail: no re-compression; keeps body byte-exact for streaming
+    # 9router derives the client IP from the TCP peer, and trusts x-forwarded-for / x-real-ip
+    # only when that peer is loopback. We ARE loopback now, so we must stamp the real client
+    # address ourselves -- otherwise the dashboard/auth-middleware sees 127.0.0.1 and treats
+    # every remote caller as local. Client-supplied values were dropped by the dict comp above.
+    headers["x-forwarded-for"] = request.client.host if request.client else "unknown"
     req = _client.build_request(request.method, f"{UPSTREAM}/{path}",
                                 content=raw, headers=headers,
                                 params=request.query_params)
