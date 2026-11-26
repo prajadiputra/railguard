@@ -1,0 +1,1 @@
+{"result":"ok","ts":"2026-11-26T07:46:48+00:00","front_door":"0.0.0.0:20128","9router":"127.0.0.1:20129","canary_http":"200","audit_delta":1,"netbird_noauth":"200","public_noauth":"200","9router_direct_netbird":"000"}

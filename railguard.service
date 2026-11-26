@@ -1,0 +1,20 @@
+[Unit]
+Description=Railguard DLP proxy (front door for 9router)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/AI/railguard
+# Public entry point: clients hit 0.0.0.0:20128 here; 9router itself is loopback-only on 20129.
+Environment="RG_UPSTREAM=http://127.0.0.1:20129"
+Environment="RG_AUDIT=/root/AI/railguard/audit.jsonl"
+ExecStart=/usr/bin/python3 -m uvicorn railguard:app --host 0.0.0.0 --port 20128 --log-level warning
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=9Router LLM Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Matches the previously-manual launch; --skip-update prevents surprise auto-restarts.
+ExecStart=/usr/bin/node-24 --dns-result-order=ipv4first /root/.local/lib/node_modules/9router/cli.js --tray --skip-update -p 20128
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+# Don't escalate to SIGKILL instantly; allow graceful shutdown.
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

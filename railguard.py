@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Railguard: DLP redaction proxy in front of 9router.
+
+Clients -> railguard (:20129) -> 9router (:20128) -> provider.
+Secrets in outbound prompt bodies are replaced with [REDACTED:<kind>].
+Audit log stores kind+count+sha256(body) only -- never the secret.
+
+Run:  uvicorn railguard:app --host 127.0.0.1 --port 20129
+Test: python3 railguard.py --selftest
+ponytail: request-side only (responses pass through untouched), no vault/restore.
+         Add reversible placeholders only if a provider ever needs the real value.
+"""
+import hashlib
+import json
+import os
+import re
+import time
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
+
+UPSTREAM = os.getenv("RG_UPSTREAM", "http://127.0.0.1:20128").rstrip("/")
+AUDIT = os.getenv("RG_AUDIT", "/root/AI/railguard/audit.jsonl")
+WARN_ONLY = os.getenv("RG_WARN_ONLY") == "1"  # audit without mutating (tuning mode)
+DISABLED = {s.strip() for s in os.getenv("RG_DISABLE", "").split(",") if s.strip()}
+
+PATTERNS = [
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)),
+    ("aws-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
+    ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}")),
+    ("openai-key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}")),
+    ("slack-token", re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{10,}")),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")),
+    ("db-url", re.compile(r"\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mssql)://)[^\s:/@]+:[^\s@/]+@")),
+    ("credential-assign", re.compile(
+        r"(?i)\b([a-z0-9_.\-]*(?:api[_-]?key|apikey|secret|token|password|passwd|pwd|access[_-]?key|private[_-]?key)[a-z0-9_.\-]*)[\"']?\s*[:=]\s*\\?[\"']?([A-Za-z0-9_\-\.\+/=]{12,})")),
+    ("bearer", re.compile(r"(?i)\b(bearer)\s+([A-Za-z0-9_\-\.=]{16,})")),
+]
+
+app = FastAPI()
+_client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0))
+
+
+def _scrub_str(s, hits):
+    for label, rx in PATTERNS:
+        if label in DISABLED:
+            continue
+        def sub(m, label=label):
+            hits[label] = hits.get(label, 0) + 1
+            if label == "db-url":
+                return m.group(1) + "[REDACTED:db-url]@"
+            if label in ("credential-assign", "bearer"):
+                return m.group(1) + ("=" if label == "credential-assign" else " ") + f"[REDACTED:{label}]"
+            return f"[REDACTED:{label}]"
+        s = rx.sub(sub, s)
+    return s
+
+
+def scrub_obj(obj, hits):
+    if isinstance(obj, str):
+        return _scrub_str(obj, hits)
+    if isinstance(obj, list):
+        return [scrub_obj(v, hits) for v in obj]
+    if isinstance(obj, dict):
+        return {k: scrub_obj(v, hits) for k, v in obj.items()}
+    return obj
+
+
+def scrub_body(raw: bytes, content_type: str):
+    """Return (bytes, hits). JSON bodies are scrubbed per string value so keys stay valid."""
+    hits = {}
+    if "json" in content_type:
+        try:
+            return json.dumps(scrub_obj(json.loads(raw), hits)).encode(), hits
+        except Exception:
+            pass  # malformed JSON -> fall through to raw scrub, upstream will reject anyway
+    return _scrub_str(raw.decode("utf-8", "replace"), hits).encode(), hits
+
+
+def audit(path, hits, raw, status):
+    if not hits:
+        return
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "path": path,
+           "hits": hits, "n_bytes": len(raw),
+           "sha256": hashlib.sha256(raw).hexdigest()[:16], "status": status}
+    with open(AUDIT, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+@app.get("/__health")
+async def health():
+    return {"ok": True, "upstream": UPSTREAM}
+
+
+@app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+async def proxy(path: str, request: Request):
+    raw = await request.body()
+    ctype = request.headers.get("content-type", "")
+    if raw and ctype:
+        scrubbed, hits = scrub_body(raw, ctype)
+        if hits:
+            audit("/" + path, hits, raw, "warn-only" if WARN_ONLY else "scrubbed")
+        if not WARN_ONLY:
+            raw = scrubbed
+    headers = {k: v for k, v in request.headers.items()
+               if k.lower() not in ("host", "content-length", "accept-encoding")}
+    headers["accept-encoding"] = "identity"  # ponytail: no re-compression; keeps body byte-exact for streaming
+    req = _client.build_request(request.method, f"{UPSTREAM}/{path}",
+                                content=raw, headers=headers,
+                                params=request.query_params)
+    resp = await _client.send(req, stream=True)
+    return StreamingResponse(resp.aiter_raw(), status_code=resp.status_code,
+                             headers={k: v for k, v in resp.headers.items()
+                                      if k.lower() not in ("content-length",
+                                                           "transfer-encoding", "connection")},
+                             background=BackgroundTask(resp.aclose))
+
+
+def _selftest():
+    cases = {
+        "aws": ("key AKIAIOSFODNN7EXAMPLE here", "aws-key"),
+        "gh": ("tok ghp_16C7e42F292c6912E7710c838347Ae178B4a x", "github-token"),
+        "oa": ("Bearer sk-proj-abcdefghijklmnopqrstuvwxyz123", "openai-key"),
+        "pw": ('{"password":"Hunter2SuperSecret"}', "credential-assign"),
+        "db": ("postgres://user:pa55word@host:5432/db", "db-url"),
+        "pem": ("-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----", "private-key"),
+        "openai": ("sk-abcdefghijklmnopqrstuvwxyz012345", "openai-key"),
+        "jwt": ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop", "jwt"),
+        "clean": ("no secrets here, just words", None),
+    }
+    for name, (text, expect) in cases.items():
+        out = json.dumps(scrub_obj({"messages": [{"content": text}]}, {}))
+        if expect is None:
+            assert "REDACTED" not in out, (name, out)
+        else:
+            assert f"REDACTED:{expect}" in out, (name, out)
+    # JSON must stay valid and keys untouched
+    raw = json.dumps({"model": "m", "messages": [{"role": "user", "content": "x AKIAIOSFODNN7EXAMPLE"}],
+                      "tools": [{"function": {"name": "f"}}]}).encode()
+    body, hits = scrub_body(raw, "application/json")
+    parsed = json.loads(body)
+    assert parsed["model"] == "m" and parsed["tools"][0]["function"]["name"] == "f"
+    assert hits == {"aws-key": 1}, hits
+    # raw fallback for non-JSON
+    _, h2 = scrub_body(b"password=hunter2hunter2hunter2", "text/plain")
+    assert h2, h2
+    print("railguard selftest: all assertions passed")
+
+
+if __name__ == "__main__":
+    import sys
+    if "--selftest" in sys.argv:
+        _selftest()
+    else:
+        print("run: uvicorn railguard:app --host 127.0.0.1 --port 20129")
