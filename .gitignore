@@ -2,3 +2,5 @@ audit.jsonl
 *.log
 __pycache__/
 canary.out
+host.env
+switchover*.json

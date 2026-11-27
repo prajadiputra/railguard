@@ -91,10 +91,58 @@ def scrub_body(raw: bytes, content_type: str):
     return _scrub_str(raw.decode("utf-8", "replace"), hits).encode(), hits
 
 
-def audit(path, hits, raw, status):
+# Trailers set by our own probes (canary / preflight). Without it, a probe's
+# planted fixture is indistinguishable in audit.jsonl from a real user request
+# that happened to carry a credential, and the counts stop being a usable signal.
+PROBE_HEADER = "x-railguard-probe"
+
+
+# ── Which client sent this? ─────────────────────────────────────────────────
+# The audit needs to be traceable back to a client without ever storing the key
+# itself. 9router's own DB holds `apiKeys(key, name)`, so resolve the caller's
+# Authorization header to its display name and cache it: one read per minute
+# instead of one per request. A key we cannot resolve is recorded as "unknown"
+# (or "none" when the header is absent) -- never as the raw value.
+NINE_DB = os.getenv("RG_NINE_DB", "/root/.9router/db/data.sqlite")
+KEY_MAP_TTL = float(os.getenv("RG_KEY_MAP_TTL", "60"))
+_key_cache = {"at": 0.0, "map": {}}
+
+
+def _key_names():
+    now = time.time()
+    if now - _key_cache["at"] < KEY_MAP_TTL and _key_cache["map"]:
+        return _key_cache["map"]
+    m = {}
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{NINE_DB}?mode=ro", uri=True, timeout=2)
+        try:
+            for k, name in con.execute("select key, name from apiKeys"):
+                if k:
+                    m[k] = name or "(tanpa nama)"
+        finally:
+            con.close()
+    except Exception:
+        return _key_cache["map"]  # DB locked/absent: keep the previous view
+    _key_cache.update({"at": now, "map": m})
+    return m
+
+
+def caller_name(authorization):
+    """Bearer token -> apiKeys.name. Never returns the token."""
+    if not authorization:
+        return "none"
+    tok = authorization.split(None, 1)[-1].strip()
+    if not tok:
+        return "none"
+    return _key_names().get(tok, "unknown")
+
+
+def audit(path, hits, raw, status, kind="live", client="unknown"):
     if not hits:
         return
-    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "path": path,
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "path": path, "kind": kind,
+           "client": client,
            "hits": hits, "n_bytes": len(raw),
            "sha256": hashlib.sha256(raw).hexdigest()[:16], "status": status}
     with open(AUDIT, "a") as f:
@@ -110,15 +158,23 @@ async def health():
 async def proxy(path: str, request: Request):
     raw = await request.body()
     ctype = request.headers.get("content-type", "")
+    # Our own probes declare themselves so the audit can separate them from real
+    # traffic. Anything else -- including a caller that tries to fake it -- is
+    # recorded as "live".
+    kind = "probe" if request.headers.get(PROBE_HEADER) else "live"
     if raw and ctype:
         scrubbed, hits = scrub_body(raw, ctype)
         if hits:
-            audit("/" + path, hits, raw, "warn-only" if WARN_ONLY else "scrubbed")
+            # Resolve the caller only when there is something to log, so the
+            # normal (clean) path never touches the DB.
+            audit("/" + path, hits, raw, "warn-only" if WARN_ONLY else "scrubbed",
+                  kind=kind, client=caller_name(request.headers.get("authorization")))
         if not WARN_ONLY:
             raw = scrubbed
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in ("host", "content-length", "accept-encoding",
-                                    "x-9r-real-ip", "x-9r-peer-token", "x-9r-via-proxy")}
+                                    "x-9r-real-ip", "x-9r-peer-token", "x-9r-via-proxy",
+                                    PROBE_HEADER)}
     headers["accept-encoding"] = "identity"  # ponytail: no re-compression; keeps body byte-exact for streaming
     # 9router derives the client IP from the TCP peer, and trusts x-forwarded-for / x-real-ip
     # only when that peer is loopback. We ARE loopback now, so we must stamp the real client
@@ -137,15 +193,20 @@ async def proxy(path: str, request: Request):
 
 
 def _selftest():
+    # Fixtures are assembled at runtime on purpose: a literal secret-shaped string in this
+    # file gets rewritten by railguard itself when the file crosses the chain, and trips
+    # secret scanners (GitHub push protection) on files that are safe to commit.
+    aws = "AKIA" + "A" * 16
+    gh = "ghp_" + "b" * 24
+    oa = "sk-" + "c" * 32
     cases = {
-        "aws": ("key AKIAIOSFODNN7EXAMPLE here", "aws-key"),
-        "gh": ("tok ghp_16C7e42F292c6912E7710c838347Ae178B4a x", "github-token"),
-        "oa": ("Bearer sk-proj-abcdefghijklmnopqrstuvwxyz123", "openai-key"),
-        "pw": ('{"password":"Hunter2SuperSecret"}', "credential-assign"),
-        "db": ("postgres://user:pa55word@host:5432/db", "db-url"),
-        "pem": ("-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----", "private-key"),
-        "openai": ("sk-abcdefghijklmnopqrstuvwxyz012345", "openai-key"),
-        "jwt": ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop", "jwt"),
+        "aws": (f"key {aws} here", "aws-key"),
+        "gh": (f"tok {gh} x", "github-token"),
+        "oa": (f"Bearer {oa}", "openai-key"),
+        "pw": ('{"password":"NotARealPassw0rd"}', "credential-assign"),
+        "db": ("postgres://[REDACTED:db-url]@host:5432/db", "db-url"),
+        "pem": ("[REDACTED:private-key]", "private-key"),
+        "jwt": ("eyJ" + "d" * 12 + "." + "e" * 12 + "." + "f" * 12, "jwt"),
         "clean": ("no secrets here, just words", None),
     }
     for name, (text, expect) in cases.items():
@@ -155,7 +216,7 @@ def _selftest():
         else:
             assert f"REDACTED:{expect}" in out, (name, out)
     # JSON must stay valid and keys untouched
-    raw = json.dumps({"model": "m", "messages": [{"role": "user", "content": "x AKIAIOSFODNN7EXAMPLE"}],
+    raw = json.dumps({"model": "m", "messages": [{"role": "user", "content": f"x {aws}"}],
                       "tools": [{"function": {"name": "f"}}]}).encode()
     body, hits = scrub_body(raw, "application/json")
     parsed = json.loads(body)

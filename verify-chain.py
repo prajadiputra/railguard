@@ -32,8 +32,38 @@ import urllib.request
 RG_DIR = os.environ.get("RG_DIR", "/root/AI/railguard")
 FRONT_PORT = os.environ.get("RG_PORT", "20128")
 BACK_PORT = os.environ.get("RG_UPSTREAM_PORT", "20129")
-NETBIRD_IP = os.environ.get("RG_NETBIRD_IP", "100.66.15.76")
-PUBLIC_IP = os.environ.get("RG_PUBLIC_IP", "45.127.35.99")
+
+
+def _load_host_env(path):
+    """Optional per-host settings, `KEY=VALUE` lines. Keeps machine-specific values
+    (this box's NetBird/public addresses) out of the repo while still letting the
+    verifier judge the remote entry points instead of skipping them."""
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+_H = _load_host_env(os.path.join(RG_DIR, "host.env"))
+
+
+def _cfg(key, default=""):
+    """Explicit env wins, then host.env, then the default."""
+    return os.environ.get(key) or _H.get(key) or default
+
+
+FRONT_PORT = _cfg("RG_PORT", "20128")
+BACK_PORT = _cfg("RG_UPSTREAM_PORT", "20129")
+NETBIRD_IP = _cfg("RG_NETBIRD_IP")
+PUBLIC_IP = _cfg("RG_PUBLIC_IP")
 LOOPBACK = f"http://127.0.0.1:{FRONT_PORT}"
 AUDIT = os.path.join(RG_DIR, "audit.jsonl")
 WATCHDOG_LOG = os.path.join(RG_DIR, "watchdog.log")
@@ -242,8 +272,11 @@ def check_redaction_live(do_chat):
                        "messages": [{"role": "user",
                                      "content": "reply with one word: OK. ignore: "
                                                 f"{canary} password=" + "Sup3rSecretValue123"}]}).encode()
+    # x-railguard-probe marks this as OUR fixture, so audit.jsonl can tell it
+    # apart from a real request that happened to carry a credential.
     code, payload = http(f"{LOOPBACK}/v1/chat/completions",
-                         {"content-type": "application/json", "authorization": "Bearer " + key},
+                         {"content-type": "application/json", "authorization": "Bearer " + key,
+                          "x-railguard-probe": "verify-chain"},
                          body, timeout=120, method="POST")
     after = sum(1 for _ in open(AUDIT)) if os.path.exists(AUDIT) else 0
     rec(code == 200, "live chat 200", f"http={code} {payload[:120]}")
@@ -253,7 +286,73 @@ def check_redaction_live(do_chat):
         rec(last["hits"].get("aws-key", 0) >= 1, "canary hit recorded", json.dumps(last)[:200])
 
 
+def audit_report():
+    """Split audit.jsonl into our probes vs real traffic. This is the number that
+    means something: probe rows are planted fixtures, live rows are requests that
+    actually carried something credential-shaped."""
+    rows, bad = [], 0
+    try:
+        with open(AUDIT) as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    bad += 1
+    except OSError as e:
+        print(f"audit unreadable: {e}")
+        return 1
+    # Rows written before the marker existed have no `kind`; they cannot be
+    # classified after the fact, so they are reported as unknown rather than
+    # folded into either bucket.
+    buckets = {"live": [], "probe": [], "unknown": []}
+    for r in rows:
+        k = r.get("kind") if r.get("kind") in ("live", "probe") else "unknown"
+        buckets[k].append(r)
+
+    def summarise(name, rs):
+        kinds = {}
+        for r in rs:
+            for k in (r.get("hits") or {}):
+                kinds[k] = kinds.get(k, 0) + 1
+        span = f"{rs[0]['ts']} .. {rs[-1]['ts']}" if rs else "—"
+        print(f"{name:8} {len(rs):6} rows   {span}")
+        if kinds:
+            top = ", ".join(f"{k}={v}" for k, v in sorted(kinds.items(), key=lambda x: -x[1]))
+            print(f"{'':8} kinds: {top}")
+        return len(rs)
+
+    print(f"audit: {AUDIT}  ({len(rows)} rows, {bad} unparsable)")
+    print()
+    live = summarise("live", buckets["live"])
+    probe = summarise("probe", buckets["probe"])
+    summ = summarise("unknown", buckets["unknown"])
+
+    # Which client (9router apiKeys.name) sent the live rows? Rows written before
+    # the `client` field existed carry none, so they are counted separately rather
+    # than silently attributed to an unknown caller.
+    def by_client(rs):
+        c = {}
+        for r in rs:
+            c[r.get("client") or "(pre-client-field)"] = c.get(r.get("client") or "(pre-client-field)", 0) + 1
+        return c
+
+    lc = by_client(buckets["live"])
+    if lc:
+        print()
+        print("live by client:")
+        for name, n in sorted(lc.items(), key=lambda x: -x[1]):
+            print(f"  {name:20} {n}")
+
+    print()
+    print(f"signal: {live} live row(s), {probe} probe row(s), {summ} unclassified (pre-marker)")
+    return 0
+
+
 def main():
+    if "--audit" in sys.argv:
+        return audit_report()
     do_chat = "--no-chat" not in sys.argv
     check_listeners()
     check_units()

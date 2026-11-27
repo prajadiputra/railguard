@@ -52,6 +52,7 @@ rollback() {
   exit 1
 }
 
+CANARY="AKIA$(printf 'A%.0s' {1..16})"  # runtime-assembled: no secret-shaped literal in the repo
 KEY=$($PY - <<'PYEOF'
 import sqlite3
 c = sqlite3.connect('file:/root/.9router/db/data.sqlite?mode=ro', uri=True)
@@ -73,7 +74,7 @@ if [ "$pre" != "200" ]; then
 fi
 lb=$(wc -l <"$AUDIT" 2>/dev/null || echo 0)
 curl -s -o /dev/null -m 15 -X POST "http://127.0.0.1:$PRE/v1/chat/completions" -H 'content-type: application/json' \
-  -d '{"model":"x","messages":[{"role":"user","content":"preflight AKIAIOSFODNN7EXAMPLE password=PreflightSecret123456"}]}'
+  -d '{"model":"x","messages":[{"role":"user","content":"preflight ${CANARY} password=PreflightSecret123456"}]}'
 la=$(wc -l <"$AUDIT" 2>/dev/null || echo 0)
 [ "$la" -gt "$lb" ] || { pkill -f "railguard:app"; rollback "preflight: scrub/audit did not fire"; }
 echo "preflight ok: $(tail -1 "$AUDIT")"
@@ -109,7 +110,7 @@ b=$(wc -l <"$AUDIT" 2>/dev/null || echo 0)
 canary=$(curl -s -m 90 -o "$RG/canary.out" -w '%{http_code}' \
   -X POST "http://127.0.0.1:$OLD/v1/chat/completions" \
   -H 'content-type: application/json' -H "authorization: Bearer $KEY" \
-  -d '{"model":"gtnk","stream":false,"messages":[{"role":"user","content":"reply with one word: OK. data: AKIAIOSFODNN7EXAMPLE password=CanarySecret123456"}]}')
+  -d '{"model":"gtnk","stream":false,"messages":[{"role":"user","content":"reply with one word: OK. data: ${CANARY} password=CanarySecret123456"}]}')
 a=$(wc -l <"$AUDIT" 2>/dev/null || echo 0)
 echo "canary http $canary, audit delta $((a-b))"
 [ "$canary" = "200" ] || { echo "canary body:"; head -c 400 "$RG/canary.out"; rollback "canary chat failed (http $canary)"; }
